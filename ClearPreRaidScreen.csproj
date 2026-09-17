@@ -1,0 +1,69 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Clearly Pre-Raid Screen (清晰备战界面) → SPT 5.0 (BepInEx 6 / Unity IL2CPP)
+
+    功能：在「备战倒计时」界面隐藏场景背景（EnvironmentUI），
+          进战局时再恢复。也就是把开打前那个带环境预览的界面清干净。
+
+    ── 依赖核查结论（移植前逐项对照过 5.0 的 interop）──────────────
+      EFT.UI.Matchmaker.MatchmakerFinalCountdown                          ✓
+      MatchmakerFinalCountdown.Show(Profile, Il2CppSystem.DateTime)       ⚠ 见下
+      EFT.UI.EnvironmentUI                                                ✓
+      UnityEngine.Object.FindObjectOfType(Type)                           ✓ 非泛型重载存在
+      UnityEngine.Object.op_Equality(Object, Object)                      ✓ 重载在（判空可靠）
+
+    ── 与原版（4.x / Mono）的差异 ────────────────────────────────
+      1. BaseUnityPlugin/Awake → BasePlugin/Load
+      2. harmony.PatchAll()（无参）→ 显式 PatchAll(typeof(...)) 逐个挂
+      3. **签名匹配里的 System.DateTime → 必须换成 Il2CppSystem.DateTime**
+         原版写的是 `new Type[] { typeof(Profile), typeof(DateTime) }`，
+         而游戏的签名是 `Show(Profile, Il2CppSystem.DateTime)`。
+         IL2CPP 下这是两个完全不同的类型，签名对不上 ⇒ AccessTools.Method
+         返回 null ⇒ **补丁静默挂不上**。本版改为按「名字 + 参数个数」枚举，
+         彻底不碰参数类型，避免以后再被同类问题咬到。
+      4. FindObjectOfType<T>() 泛型 → 非泛型 FindObjectOfType(Type)
+      5. 新增工程文件（原仓库没有 .csproj）
+  -->
+
+  <PropertyGroup>
+    <TargetFramework>net6.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <AssemblyName>ClearPreRaidScreen</AssemblyName>
+    <RootNamespace>ClearPreRaidScreen</RootNamespace>
+    <Version>5.0.0</Version>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <Nullable>disable</Nullable>
+    <NoWarn>$(NoWarn);CS0436;CS0108;CS0114</NoWarn>
+    <OutDir>I:\build\BepInEx\plugins\ClearPreRaidScreen</OutDir>
+  </PropertyGroup>
+
+  <PropertyGroup>
+    <GameDir>I:\build</GameDir>
+    <BepInExCore>$(GameDir)\BepInEx\core</BepInExCore>
+    <InteropDir>$(GameDir)\BepInEx\interop</InteropDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="BepInEx.Core">
+      <HintPath>$(BepInExCore)\BepInEx.Core.dll</HintPath><Private>false</Private>
+    </Reference>
+    <Reference Include="BepInEx.Unity.IL2CPP">
+      <HintPath>$(BepInExCore)\BepInEx.Unity.IL2CPP.dll</HintPath><Private>false</Private>
+    </Reference>
+    <Reference Include="0Harmony">
+      <HintPath>$(BepInExCore)\0Harmony.dll</HintPath><Private>false</Private>
+    </Reference>
+    <Reference Include="Il2CppInterop.Runtime">
+      <HintPath>$(BepInExCore)\Il2CppInterop.Runtime.dll</HintPath><Private>false</Private>
+    </Reference>
+    <Reference Include="Il2CppInterop.Common">
+      <HintPath>$(BepInExCore)\Il2CppInterop.Common.dll</HintPath><Private>false</Private>
+    </Reference>
+  </ItemGroup>
+
+  <ItemGroup>
+    <Reference Include="$(InteropDir)\*.dll"><Private>false</Private></Reference>
+  </ItemGroup>
+
+</Project>
