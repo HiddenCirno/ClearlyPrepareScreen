@@ -18,26 +18,25 @@ namespace ClearPreRaidScreen
     /// 功能：备战倒计时界面弹出时隐藏场景背景（EnvironmentUI），进战局时恢复。
     ///
     /// ══════════════════════════════════════════════════════════════════
-    ///  移植要点
+    ///  上一次「补丁挂载成功但毫无效果」的教训 —— 两条，都记在这里
     ///
-    ///  ① **`System.DateTime` ≠ `Il2CppSystem.DateTime`**
-    ///     原版按签名匹配：
-    ///         new Type[] { typeof(Profile), typeof(DateTime) }
-    ///     而 5.0 里游戏的签名是：
-    ///         Show(EFT.Profile activeProfile, Il2CppSystem.DateTime gameStartTime)
-    ///     IL2CPP 下这是**两个完全不同的类型**，签名对不上 ⇒ AccessTools.Method
-    ///     返回 null ⇒ **补丁静默挂不上，日志里可能只有一条 Harmony 警告**。
-    ///     本版改为按「名字 + 参数个数」枚举，彻底不碰参数类型。
+    ///  ① **静默 early return**。上一版 Postfix 里有三个 `return` 是不打日志的：
+    ///         if (found == null) return;
+    ///         if (envUI == null) return;
+    ///         if (go == null) return;
+    ///     结果实机「什么都没发生、日志一行没有」，完全无法定位是
+    ///     「补丁没触发」还是「触发了但没找到对象」。
+    ///     ⇒ 现在**每个分支都必须留下痕迹**。
     ///
-    ///  ② **这里的 `== null` / `!= null` 是可靠的**
-    ///     FACT.md 记过「Il2CppObjectBase 未重载不等号，比较退化为托管引用比较」——
-    ///     那说的是**裸 interop 类型**。而 `UnityEngine.Object` 在 interop 里
-    ///     生成时**带了 `op_Equality(Object, Object)`**（已核实存根），
-    ///     所以它派生类型上的 `!= null` 会走 Unity 的假空对象语义。
-    ///     这很关键：`CachedEnvUI` 是跨场景缓存的，EnvironmentUI 可能已经被销毁，
-    ///     若判空不可靠，`CachedEnvUI.gameObject` 就是访问违例（不可捕获，直接闪退）。
+    ///  ② **`MatchmakerFinalCountdown` 有两个 `Show` 重载**：
+    ///         Show(FinalCountdownScreenController)          public virtual  ← 框架入口
+    ///         Show(Profile, Il2CppSystem.DateTime)          private         ← 内部数据入口
+    ///     上一版只挂了后者。若游戏实际走的是公开虚方法那条路，补丁就永远不会触发。
+    ///     ⇒ 现在**两个都挂**（Postfix 幂等，重复执行无害）。
     ///
-    ///  ③ `FindObjectOfType&lt;T&gt;()` 是泛型方法 → 改用非泛型 `FindObjectOfType(Type)`。
+    ///  ③ 诊断用 `FindObjectsOfType(Type, true)`（**含未激活**）——
+    ///     若 EnvironmentUI 存在但处于 inactive，单靠 FindObjectOfType 是找不到的，
+    ///     而那正好会解释「找不到对象」。
     /// ══════════════════════════════════════════════════════════════════
     /// </summary>
     [BepInPlugin(PluginsInfo.GUID, PluginsInfo.NAME, PluginsInfo.VERSION)]
@@ -52,8 +51,6 @@ namespace ClearPreRaidScreen
 
             var harmony = new Harmony(PluginsInfo.GUID);
 
-            // ⚠ 不用无参 PatchAll()（扫整个程序集）—— 显式指定目标，
-            //   挂不上时才能定位到具体是哪一个。
             Type[] patches = { typeof(Patch_MatchmakerFinalCountdown_Show), typeof(GameStartPatch) };
 
             int ok = 0, fail = 0;
@@ -68,7 +65,6 @@ namespace ClearPreRaidScreen
                 catch (Exception ex)
                 {
                     fail++;
-                    // 挂不上必须吵出来 —— TargetMethod() 返回 null 会让 PatchAll 静默通过
                     Log.LogError($"[备战界面] 补丁挂载失败 {t.Name}: {ex}");
                 }
             }
@@ -82,48 +78,89 @@ namespace ClearPreRaidScreen
         [HarmonyPatch]
         internal class Patch_MatchmakerFinalCountdown_Show
         {
-            private static MethodBase TargetMethod()
+            /// <summary>
+            /// 把 MatchmakerFinalCountdown 上**所有**叫 Show 的重载都挂上，
+            /// 不按参数类型匹配 —— 5.0 里第二个参数是 Il2CppSystem.DateTime，
+            /// 拿 System.DateTime 去匹配必然落空。
+            /// </summary>
+            private static IEnumerable<MethodBase> TargetMethods()
             {
-                // ⚠ 按「名字 + 参数个数」找，不匹配参数类型 ——
-                //   5.0 的第二个参数是 Il2CppSystem.DateTime，
-                //   拿 System.DateTime 去匹配必然落空（见类注释 ①）。
                 var found = new List<MethodBase>();
                 foreach (var m in AccessTools.GetDeclaredMethods(typeof(MatchmakerFinalCountdown)))
                 {
-                    if (m.Name == "Show" && m.GetParameters().Length == 2) found.Add(m);
+                    if (m.Name == "Show") found.Add(m);
                 }
 
                 if (found.Count == 0)
                 {
-                    // 绝不返回 null
-                    throw new MissingMethodException(
-                        "MatchmakerFinalCountdown.Show(2 参数) 未找到，备战界面背景将不会被隐藏");
+                    throw new MissingMethodException("MatchmakerFinalCountdown.Show 未找到");
                 }
 
-                Debug.Log($"[备战界面] MatchmakerFinalCountdown.Show 找到 {found.Count} 个 2 参数重载");
-                return found[0];
+                foreach (var m in found)
+                {
+                    Debug.Log($"[备战界面] 将挂钩 Show({m.GetParameters().Length} 参数)");
+                }
+                return found;
             }
 
             [HarmonyPostfix]
-            static void Postfix()
+            static void Postfix(MethodBase __originalMethod)
             {
+                // ★ 第一行就留痕：能区分「补丁没触发」和「触发了但后面失败」
+                Debug.Log($"[备战界面] Show 被调用（{__originalMethod?.GetParameters().Length} 参数重载）");
+
                 try
                 {
-                    // 非泛型 FindObjectOfType（见类注释 ③）
+                    // 诊断：先按「含未激活」查一遍，看看 EnvironmentUI 到底存不存在
+                    var all = UnityEngine.Object.FindObjectsOfType(
+                        Il2CppType.Of<EnvironmentUI>(), true);
+                    Debug.Log($"[备战界面] EnvironmentUI 实例总数（含未激活）= {all?.Length ?? -1}");
+
+                    if (all != null)
+                    {
+                        for (int i = 0; i < all.Length && i < 4; i++)
+                        {
+                            var o = all[i];
+                            if (o == null) { Debug.Log($"[备战界面]   #{i} <null>"); continue; }
+                            var c = o.TryCast<EnvironmentUI>();
+                            var g = c?.gameObject;
+                            Debug.Log($"[备战界面]   #{i} '{g?.name}' active={g?.activeSelf} " +
+                                      $"activeInHierarchy={g?.activeInHierarchy}");
+                        }
+                    }
+
+                    // 正式逻辑：只对【激活】的那个动手（与原版语义一致）
                     var found = UnityEngine.Object.FindObjectOfType(Il2CppType.Of<EnvironmentUI>());
-                    if (found == null) return;
+                    if (found == null)
+                    {
+                        Debug.LogWarning("[备战界面] FindObjectOfType<EnvironmentUI> 返回空 " +
+                                         "（上面若有实例但 active=False，就是它没被激活）");
+                        return;
+                    }
 
                     var envUI = found.TryCast<EnvironmentUI>();
-                    if (envUI == null) return;
+                    if (envUI == null)
+                    {
+                        Debug.LogWarning("[备战界面] TryCast<EnvironmentUI> 失败");
+                        return;
+                    }
 
                     var go = envUI.gameObject;
-                    if (go == null) return;
+                    if (go == null)
+                    {
+                        Debug.LogWarning("[备战界面] EnvironmentUI.gameObject 为空");
+                        return;
+                    }
 
                     if (go.activeSelf)
                     {
                         CachedEnvUI = envUI;
                         go.SetActive(false);
-                        Debug.Log("[备战界面] 已隐藏 EnvironmentUI（备战界面背景）");
+                        Debug.Log("[备战界面] ★ 已隐藏 EnvironmentUI（备战界面背景）");
+                    }
+                    else
+                    {
+                        Debug.Log("[备战界面] EnvironmentUI 本来就是隐藏的，无需处理");
                     }
                 }
                 catch (Exception ex)
@@ -141,7 +178,6 @@ namespace ClearPreRaidScreen
         {
             private static MethodBase TargetMethod()
             {
-                // 不用 nameof(GameWorld.OnGameStarted) —— 该方法非 public，nameof 编译期不可见
                 var m = AccessTools.Method(typeof(GameWorld), "OnGameStarted");
                 if (m == null) throw new MissingMethodException("GameWorld.OnGameStarted 未找到");
                 return m;
@@ -152,18 +188,25 @@ namespace ClearPreRaidScreen
             {
                 try
                 {
-                    // ★ 这里的 != null 走的是 UnityEngine.Object 的 op_Inequality，
-                    //   也就是 Unity 的假空对象语义 —— 对象已被销毁时会正确地判为 null。
-                    //   （见类注释 ②：这正是本插件最需要的地方）
-                    if (CachedEnvUI == null) return;
+                    if (CachedEnvUI == null)
+                    {
+                        // 也留痕：说明这次战局全程没隐藏过背景
+                        Debug.Log("[备战界面] 进战局，但本次没有隐藏过 EnvironmentUI（无需恢复）");
+                        return;
+                    }
 
                     var go = CachedEnvUI.gameObject;
-                    if (go == null) return;
+                    if (go == null)
+                    {
+                        Debug.LogWarning("[备战界面] 缓存的 EnvironmentUI 已失效");
+                        CachedEnvUI = null;
+                        return;
+                    }
 
                     if (!go.activeSelf)
                     {
                         go.SetActive(true);
-                        Debug.Log("[备战界面] 已恢复 EnvironmentUI");
+                        Debug.Log("[备战界面] ★ 已恢复 EnvironmentUI");
                     }
                 }
                 catch (Exception ex)
